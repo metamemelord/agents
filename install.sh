@@ -20,36 +20,96 @@ instructions="$source_dir/instructions.md"
 [ -f "$instructions" ] || { printf 'Missing %s\n' "$instructions" >&2; exit 1; }
 
 install_item() (
-    if [ -e "$2" ] || [ -L "$2" ]; then
-        printf 'Keeping existing %s\n' "$2"
-    elif "$dry_run"; then
-        printf 'Would install %s\n' "$2"
+    mode=$1
+    src=$2
+    dest=$3
+    backup="${dest}.bak"
+
+    if "$dry_run"; then
+        if [ -e "$dest" ] || [ -L "$dest" ]; then
+            printf 'Would back up %s to %s and replace %s\n' "$dest" "$backup" "$dest"
+        else
+            printf 'Would install %s\n' "$dest"
+        fi
+        exit 0
+    fi
+
+    parent=$(dirname -- "$dest")
+    mkdir -p -- "$parent"
+    staging=$(mktemp -d -- "$parent/.agent-install.XXXXXXXXXX")
+    trap 'rm -rf -- "$staging"' 0
+    trap 'exit 1' HUP INT TERM
+    staged_item="$staging/item"
+
+    if [ "$mode" = skills ]; then
+        mkdir -- "$staged_item"
+        for skill in "$src"/*; do
+            [ -d "$skill" ] && [ -f "$skill/SKILL.md" ] || continue
+            skill_dest="$staged_item/${skill##*/}"
+            mkdir -- "$skill_dest"
+            cp -RPp -- "$skill/." "$skill_dest"
+        done
     else
-        parent=$(dirname -- "$2")
-        mkdir -p -- "$parent"
-        staging=$(mktemp -d -- "$parent/.agent-install.XXXXXXXXXX")
-        trap 'rm -rf -- "$staging"' 0
-        trap 'exit 1' HUP INT TERM
-        staged_item="$staging/${2##*/}"
+        cat -- "$src" > "$staged_item"
+    fi
 
-        if [ -d "$1" ]; then
-            mkdir -- "$staged_item"
-            cp -RPp -- "$1/." "$staged_item"
-        else
-            cat -- "$1" > "$staged_item"
-        fi
+    backed_up=false
+    prev_backup="$staging/prev-backup"
+    has_prev_backup=false
 
-        # Move through the parent so a concurrent install cannot cause nesting.
-        mv -n -- "$staged_item" "$parent/" || {
-            [ -e "$2" ] || [ -L "$2" ] || exit 1
-        }
-        if [ -e "$staged_item" ]; then
-            printf 'Keeping existing %s\n' "$2"
-        else
-            printf 'Installed %s\n' "$2"
+    restore() {
+        if "$backed_up"; then
+            mv -- "$backup" "$dest" 2>/dev/null || true
         fi
+        if "$has_prev_backup" && [ ! -e "$backup" ] && [ ! -L "$backup" ]; then
+            mv -- "$prev_backup" "$backup" 2>/dev/null || true
+        fi
+    }
+
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        if [ -e "$backup" ] || [ -L "$backup" ]; then
+            mv -- "$backup" "$prev_backup"
+            has_prev_backup=true
+        fi
+        if ! mv -- "$dest" "$backup"; then
+            restore
+            exit 1
+        fi
+        backed_up=true
+    fi
+
+    if ! mv -- "$staged_item" "$dest"; then
+        restore
+        exit 1
+    fi
+
+    if "$backed_up"; then
+        printf 'Backed up %s to %s\n' "$dest" "$backup"
+        printf 'Replaced %s\n' "$dest"
+    else
+        printf 'Installed %s\n' "$dest"
     fi
 )
+
+has_skills=false
+for skill in "$source_dir"/skills/*; do
+    [ -d "$skill" ] && [ -f "$skill/SKILL.md" ] || continue
+    has_skills=true
+    break
+done
+
+installed_paths='
+'
+nl='
+'
+
+install_once() {
+    case "$installed_paths" in
+        *"$nl$3$nl"*) return 0 ;;
+    esac
+    install_item "$1" "$2" "$3"
+    installed_paths="$installed_paths$3$nl"
+}
 
 install_agent() {
     # Look for an executable on PATH, without invoking the agent.
@@ -61,14 +121,13 @@ install_agent() {
         printf '%s\n' 'Codex gives the existing AGENTS.override.md precedence.'
     fi
     if [ -n "$2" ]; then
-        install_item "$instructions" "$2"
+        install_once file "$instructions" "$2"
     else
         printf 'For global Cursor instructions, paste %s into Cursor User Rules.\n' "$instructions"
     fi
-    for skill in "$source_dir"/skills/*; do
-        [ -d "$skill" ] && [ -f "$skill/SKILL.md" ] || continue
-        install_item "$skill" "$3/${skill##*/}"
-    done
+    if "$has_skills"; then
+        install_once skills "$source_dir/skills" "$3"
+    fi
 }
 
 found=false

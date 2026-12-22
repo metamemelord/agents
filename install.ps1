@@ -11,48 +11,109 @@ function Get-ConfigHome($Override, $Default) {
     return $Default
 }
 
-function Install-Item($Source, $Destination) {
-    if (Get-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue) {
-        Write-Host "Keeping existing $Destination"
-        return
+function Remove-ExistingPath($Path) {
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $item) { return }
+    if ($item.PSIsContainer -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        [IO.Directory]::Delete($Path)
+    } elseif ($item.PSIsContainer) {
+        Remove-Item -LiteralPath $Path -Recurse -Force -Confirm:$false
+    } else {
+        Remove-Item -LiteralPath $Path -Force -Confirm:$false
     }
+}
 
-    if (-not $PSCmdlet.ShouldProcess($Destination, 'Install')) {
-        return
+function Move-Path($SourcePath, $DestinationPath, $IsContainer) {
+    if ($IsContainer) {
+        [IO.Directory]::Move($SourcePath, $DestinationPath)
+    } else {
+        [IO.File]::Move($SourcePath, $DestinationPath)
     }
+}
 
+$pathComparer = if ([IO.Path]::DirectorySeparatorChar -eq '\') {
+    [StringComparer]::OrdinalIgnoreCase
+} else {
+    [StringComparer]::Ordinal
+}
+$installedPaths = [Collections.Generic.HashSet[string]]::new($pathComparer)
+
+function Install-Item($Destination, $File, $Directories) {
     $destinationPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
+    if (-not $installedPaths.Add($destinationPath)) {
+        return
+    }
+    $backupPath = "$destinationPath.bak"
+    $existing = Get-Item -LiteralPath $destinationPath -Force -ErrorAction SilentlyContinue
+    $action = if ($existing) { "Back up to $Destination.bak and replace" } else { 'Install' }
+
+    if (-not $PSCmdlet.ShouldProcess($Destination, $action)) {
+        return
+    }
+
     $parent = [IO.Path]::GetDirectoryName($destinationPath)
     $staging = Join-Path $parent ('.agent-install-' + [guid]::NewGuid().ToString('N'))
     $stagedItem = Join-Path $staging 'item'
+    $previousBackup = $null
     [void][IO.Directory]::CreateDirectory($staging)
 
     try {
-        if ($Source.PSIsContainer) {
+        $isContainer = $null -ne $Directories
+        if ($isContainer) {
             [void][IO.Directory]::CreateDirectory($stagedItem)
-            Get-ChildItem -LiteralPath $Source.FullName -Force | ForEach-Object {
-                Copy-Item -LiteralPath $_.FullName -Destination $stagedItem -Recurse -Force -Confirm:$false
+            foreach ($dir in $Directories) {
+                $skillDest = Join-Path $stagedItem $dir.Name
+                [void][IO.Directory]::CreateDirectory($skillDest)
+                Get-ChildItem -LiteralPath $dir.FullName -Force | ForEach-Object {
+                    Copy-Item -LiteralPath $_.FullName -Destination $skillDest -Recurse -Force -Confirm:$false
+                }
             }
         } else {
-            [IO.File]::Copy($Source.FullName, $stagedItem)
+            [IO.File]::Copy($File.FullName, $stagedItem)
         }
 
+        $backedUp = $false
+        $existingWasContainer = $false
+        $previousBackupWasContainer = $false
+
         try {
-            if ($Source.PSIsContainer) {
-                [IO.Directory]::Move($stagedItem, $destinationPath)
-            } else {
-                [IO.File]::Move($stagedItem, $destinationPath)
+            $existing = Get-Item -LiteralPath $destinationPath -Force -ErrorAction SilentlyContinue
+            if ($existing) {
+                $existingWasContainer = $existing.PSIsContainer
+                $oldBackup = Get-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue
+                if ($oldBackup) {
+                    $previousBackupWasContainer = $oldBackup.PSIsContainer
+                    $previousBackup = Join-Path $staging 'prev-backup'
+                    Move-Path $backupPath $previousBackup $previousBackupWasContainer
+                }
+                Move-Path $destinationPath $backupPath $existingWasContainer
+                $backedUp = $true
             }
-        } catch [IO.IOException] {
-            if (Get-Item -LiteralPath $destinationPath -Force -ErrorAction SilentlyContinue) {
-                Write-Host "Keeping existing $Destination"
-                return
+
+            Move-Path $stagedItem $destinationPath $isContainer
+        } catch {
+            if ($backedUp) {
+                Move-Path $backupPath $destinationPath $existingWasContainer
+            }
+            if ($previousBackup -and (Get-Item -LiteralPath $previousBackup -Force -ErrorAction SilentlyContinue) -and -not (Get-Item -LiteralPath $backupPath -Force -ErrorAction SilentlyContinue)) {
+                Move-Path $previousBackup $backupPath $previousBackupWasContainer
             }
             throw
         }
-        Write-Host "Installed $Destination"
+
+        if ($backedUp) {
+            Write-Host "Backed up $Destination to $Destination.bak"
+            Write-Host "Replaced $Destination"
+        } else {
+            Write-Host "Installed $Destination"
+        }
     } finally {
-        Remove-Item -LiteralPath $staging -Recurse -Force -Confirm:$false
+        if ($previousBackup) {
+            Remove-ExistingPath $previousBackup
+        }
+        if (Get-Item -LiteralPath $staging -Force -ErrorAction SilentlyContinue) {
+            Remove-Item -LiteralPath $staging -Recurse -Force -Confirm:$false
+        }
     }
 }
 
@@ -110,12 +171,12 @@ foreach ($agent in $agents) {
         }
     }
     if ($agent.Instructions) {
-        Install-Item $instructions $agent.Instructions
+        Install-Item -Destination $agent.Instructions -File $instructions
     } else {
         Write-Host "For global Cursor instructions, paste $($instructions.FullName) into Cursor User Rules."
     }
-    foreach ($skill in $skills) {
-        Install-Item $skill (Join-Path $agent.Skills $skill.Name)
+    if ($skills.Count -gt 0) {
+        Install-Item -Destination $agent.Skills -Directories $skills
     }
 }
 
